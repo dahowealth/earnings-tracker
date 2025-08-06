@@ -1,0 +1,100 @@
+import requests
+import pandas as pd
+import yfinance as yf
+from datetime import datetime, timedelta
+import re
+
+# ✅ Finnhub API key
+API_KEY = 'FINNHUB_API_KEY,your-api-key-here'
+
+# ✅ Date range: last 7 days
+to_date = datetime.today().strftime('%Y-%m-%d')
+from_date = (datetime.today() - timedelta(days=7)).strftime('%Y-%m-%d')
+
+# ✅ Step 1: Fetch earnings calendar
+url = f'https://finnhub.io/api/v1/calendar/earnings?from={from_date}&to={to_date}&token={API_KEY}'
+response = requests.get(url)
+data = response.json()
+
+earnings = data.get('earningsCalendar', [])
+if not earnings:
+    print("❌ No earnings in the past 7 days.")
+    exit()
+
+# ✅ Step 2: Create DataFrame
+df = pd.DataFrame(earnings)
+
+# ✅ Step 3: Keep only relevant columns
+columns_to_keep = [
+    'date', 'symbol', 'epsEstimate', 'epsActual',
+    'revenueEstimate', 'revenueActual', 'hour'
+]
+df = df[[col for col in columns_to_keep if col in df.columns]]
+
+# ✅ Step 4: Calculate surprises
+df['epsSurprise'] = df['epsActual'] - df['epsEstimate']
+df['epsSurprisePercent'] = ((df['epsSurprise']) / df['epsEstimate']) * 100
+df['revenueSurprise'] = df['revenueActual'] - df['revenueEstimate']
+df['revenueSurprisePercent'] = ((df['revenueSurprise']) / df['revenueEstimate']) * 100
+df['dayOfWeek'] = pd.to_datetime(df['date']).dt.day_name()
+
+# ✅ Step 5: Add columns for additional data
+df['Company Name'] = None
+df['Sector'] = None
+df['Net Income'] = None
+df['Operating Income'] = None
+df['Operating Expenses'] = None
+df['Gross Profit'] = None
+df['Operating Margin (%)'] = None
+df['Net Margin (%)'] = None
+
+# ✅ Optional: Filter out weird symbols
+def looks_valid(symbol):
+    return bool(re.match("^[A-Z]{1,5}$", symbol))
+
+symbols = [s for s in df['symbol'].unique().tolist() if looks_valid(s)]
+
+# ✅ Step 6: Enrich data with Yahoo Finance
+for symbol in symbols:
+    try:
+        ticker = yf.Ticker(symbol)
+
+        try:
+            info = ticker.info
+        except:
+            continue  # silently skip if info fails
+
+        df.loc[df['symbol'] == symbol, 'Company Name'] = info.get('shortName')
+        df.loc[df['symbol'] == symbol, 'Sector'] = info.get('sector')
+
+        q = ticker.quarterly_financials.T
+        if q.empty:
+            continue
+
+        latest = q.iloc[0]
+        ni = latest.get('Net Income')
+        op = latest.get('Operating Income')
+        gp = latest.get('Gross Profit')
+        rev = latest.get('Total Revenue')
+
+        df.loc[df['symbol'] == symbol, 'Net Income'] = ni
+        df.loc[df['symbol'] == symbol, 'Operating Income'] = op
+        df.loc[df['symbol'] == symbol, 'Gross Profit'] = gp
+
+        if gp is not None and op is not None:
+            df.loc[df['symbol'] == symbol, 'Operating Expenses'] = gp - op
+
+        if rev:
+            if op is not None:
+                df.loc[df['symbol'] == symbol, 'Operating Margin (%)'] = (op / rev) * 100
+            if ni is not None:
+                df.loc[df['symbol'] == symbol, 'Net Margin (%)'] = (ni / rev) * 100
+
+    except:
+        continue  # skip all errors silently
+
+# ✅ Step 7: Export to Excel
+df = df.sort_values(by='date', ascending=False)
+df.to_excel('fullRecent_Earnings.xlsx', index=False)
+
+print("✅ Done. Exported to: fullRecent_Earnings.xlsx")
